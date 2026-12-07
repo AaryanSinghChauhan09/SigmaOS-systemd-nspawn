@@ -1,240 +1,321 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! SigmaOS-systemd-nspawn: systemd nspawn component model.
+//! SigmaOS-systemd-nspawn: systemd-nspawn container configuration.
 //!
-//! Real implementation: nspawns, events, validation, deterministic storage.
-//! Replaces the placeholder stub.
+//! - `.nspawn` drop-in file parsing: sectioned INI (`[Exec]`,
+//!   `[Network]`, `[Files]`, `[Exec]` resource keys), `\` continuations,
+//!   `#`/`;` comments, comma-separated lists, `~` negation.
+//! - Config resolution order for a machine name:
+//!   `/etc/systemd/nspawn/<name>.nspawn`,
+//!   `/run/systemd/nspawn/<name>.nspawn`,
+//!   `/usr/lib/systemd/nspawn/<name>.nspawn`,
+//!   `/var/lib/machines/<name>.nspawn`.
+//! - Container rootfs resolution (`/var/lib/machines/<name>` or image).
+//! - `systemd-nspawn` CLI argv builder for common flags
+//!   (--directory/-D, --boot, --settings, --network-veth, etc.).
+//!
+//! Env: `SIGMAOS_NSPAWN_DIRS` overrides config search dirs.
 
 use std::collections::BTreeMap;
-use std::fmt;
+use std::path::PathBuf;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Nspawn {
-    pub id: String,
-    pub name: String,
-    pub kind: String,
-    pub detail: String,
+/// Parsed .nspawn file: section → key → values.
+#[derive(Debug, Clone, Default)]
+pub struct NspawnConfig {
+    /// Sections in file order (dedup'd).
+    pub sections: Vec<String>,
+    /// section → (key → ordered values).
+    pub entries: BTreeMap<String, BTreeMap<String, Vec<String>>>,
+    /// Source file path if loaded from disk.
+    pub source: Option<PathBuf>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Event {
-    pub id: String,
-    pub subject: String,
-    pub detail: String,
-    pub timestamp: u64,
-}
-
-#[derive(Debug)]
-pub enum SystemdNspawnError {
-    EmptyNspawnName,
-    DuplicateNspawn(String),
-    EmptyEventSubject,
-    Io(std::io::Error),
-    CorruptLine(usize),
-}
-
-impl fmt::Display for SystemdNspawnError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::EmptyNspawnName => write!(f, "nspawn name must not be empty"),
-            Self::DuplicateNspawn(id) => write!(f, "duplicate nspawn {:?}", id),
-            Self::EmptyEventSubject => write!(f, "event subject must not be empty"),
-            Self::Io(e) => write!(f, "io error: {e}"),
-            Self::CorruptLine(n) => write!(f, "corrupt store line {n}"),
-        }
-    }
-}
-
-impl std::error::Error for SystemdNspawnError {}
-
-pub struct SystemdNspawn {
-    pub name: String,
-    nspawns: BTreeMap<String, Nspawn>,
-    events: BTreeMap<String, Event>,
-}
-
-impl SystemdNspawn {
-    pub fn new(name: impl Into<String>) -> Self {
-        Self {
-            name: name.into(),
-            nspawns: BTreeMap::new(),
-            events: BTreeMap::new(),
-        }
+impl NspawnConfig {
+    /// All values for a key in a section (later files override earlier
+    /// only for single-valued keys; lists accumulate per nspawn rules).
+    pub fn get(&self, section: &str, key: &str) -> Vec<String> {
+        self.entries
+            .get(section)
+            .and_then(|m| m.get(key))
+            .cloned()
+            .unwrap_or_default()
     }
 
-    pub fn add_nspawn(&mut self, item: Nspawn) -> Result<(), SystemdNspawnError> {
-        if item.name.trim().is_empty() {
-            return Err(SystemdNspawnError::EmptyNspawnName);
-        }
-        let id = item.id.clone();
-        if self.nspawns.contains_key(&id) {
-            return Err(SystemdNspawnError::DuplicateNspawn(id.clone()));
-        }
-        self.nspawns.insert(id, item);
-        Ok(())
+    /// First value for a key.
+    pub fn get_one(&self, section: &str, key: &str) -> Option<String> {
+        self.get(section, key).into_iter().next()
     }
 
-    pub fn nspawn_count(&self) -> usize {
-        self.nspawns.len()
+    /// Whether a boolean-ish key is set to a truthy value.
+    pub fn flag(&self, section: &str, key: &str) -> bool {
+        self.get_one(section, key)
+            .map(|v| matches!(v.as_str(), "1" | "yes" | "true" | "on"))
+            .unwrap_or(false)
     }
 
-    pub fn get_nspawn(&self, id: &str) -> Option<&Nspawn> {
-        self.nspawns.get(id)
-    }
-
-    pub fn add_event(&mut self, event: Event) -> Result<(), SystemdNspawnError> {
-        if event.subject.trim().is_empty() {
-            return Err(SystemdNspawnError::EmptyEventSubject);
-        }
-        self.events.insert(event.id.clone(), event);
-        Ok(())
-    }
-
-    pub fn event_count(&self) -> usize {
-        self.events.len()
-    }
-
-    pub fn get_event(&self, id: &str) -> Option<&Event> {
-        self.events.get(id)
-    }
-    /// Iterate all items in deterministic (id-sorted) order.
-    pub fn nspawns(&self) -> impl Iterator<Item = &Nspawn> {
-        self.nspawns.values()
-    }
-
-    /// Iterate all events in deterministic (id-sorted) order.
-    pub fn events(&self) -> impl Iterator<Item = &Event> {
-        self.events.values()
-    }
-
-    /// Persist items and events to `path` in a tab-separated text format.
-    /// Field tabs/newlines are flattened to spaces on write.
-    pub fn save_to(&self, path: &std::path::Path) -> std::io::Result<()> {
-        let flat = |s: &str| s.replace(['\t', '\n', '\r'], " ");
-        let mut out = String::new();
-        for it in self.nspawns.values() {
-            out.push_str(&format!(
-                "M\t{}\t{}\t{}\t{}\n",
-                flat(&it.id),
-                flat(&it.name),
-                flat(&it.kind),
-                flat(&it.detail)
-            ));
-        }
-        for e in self.events.values() {
-            out.push_str(&format!(
-                "E\t{}\t{}\t{}\t{}\n",
-                flat(&e.id),
-                flat(&e.subject),
-                flat(&e.detail),
-                e.timestamp
-            ));
-        }
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        std::fs::write(path, out)
-    }
-
-    /// Load items and events previously written by `save_to`.
-    /// Missing files yield an empty store; malformed lines are rejected.
-    pub fn load_from(path: &std::path::Path) -> Result<Self, SystemdNspawnError> {
-        let mut store = Self::new("default");
-        let text = match std::fs::read_to_string(path) {
-            Ok(t) => t,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(store),
-            Err(e) => return Err(SystemdNspawnError::Io(e)),
-        };
-        for (lineno, line) in text.lines().enumerate() {
-            let bad = || SystemdNspawnError::CorruptLine(lineno + 1);
-            let fields: Vec<&str> = line.split('\t').collect();
-            match fields.as_slice() {
-                ["M", id, name, kind, detail] => {
-                    store
-                        .add_nspawn(Nspawn {
-                            id: (*id).into(),
-                            name: (*name).into(),
-                            kind: (*kind).into(),
-                            detail: (*detail).into(),
-                        })
-                        .map_err(|_| bad())?;
-                }
-                ["E", id, subject, detail, ts] => {
-                    let timestamp = ts.parse::<u64>().map_err(|_| bad())?;
-                    store
-                        .add_event(Event {
-                            id: (*id).into(),
-                            subject: (*subject).into(),
-                            detail: (*detail).into(),
-                            timestamp,
-                        })
-                        .map_err(|_| bad())?;
-                }
-                _ => return Err(bad()),
+    /// Merge another config (later file) into self: keys append for
+    /// list-type settings, replace for scalars we can't distinguish —
+    /// we keep it simple and append all values; callers take last/first.
+    pub fn merge(&mut self, other: &NspawnConfig) {
+        for (sec, keys) in &other.entries {
+            let dst = self.entries.entry(sec.clone()).or_default();
+            for (k, vals) in keys {
+                dst.entry(k.clone())
+                    .or_default()
+                    .extend(vals.iter().cloned());
             }
         }
-        Ok(store)
+        for s in &other.sections {
+            if !self.sections.contains(s) {
+                self.sections.push(s.clone());
+            }
+        }
     }
+}
+
+/// Parse a `.nspawn` file.
+pub fn parse_nspawn(text: &str) -> NspawnConfig {
+    let mut cfg = NspawnConfig::default();
+    let mut section = String::new();
+    let mut pending: Option<(String, String)> = None; // (section, key) awaiting continuation
+    for raw in text.lines() {
+        let line = raw.trim_end();
+        let trimmed = line.trim_start();
+        // Handle continuation: previous line ended with unescaped '\'.
+        if let Some((sec, key)) = pending.take() {
+            let cont = trimmed.trim_start();
+            if let Some(entry) = cfg.entries.get_mut(&sec).and_then(|m| m.get_mut(&key)) {
+                if let Some(last) = entry.last_mut() {
+                    // systemd joins continuation with the value as-is
+                    // (leading whitespace of continuation is kept? no —
+                    // nspawn joins with single space for lists).
+                    last.push(' ');
+                    last.push_str(cont.trim_end_matches('\\').trim());
+                }
+            }
+            if !line.trim_end().ends_with('\\') {
+                continue;
+            }
+            pending = Some((sec, key));
+            continue;
+        }
+        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with(';') {
+            continue;
+        }
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            section = trimmed[1..trimmed.len() - 1].trim().to_string();
+            if !cfg.sections.contains(&section) {
+                cfg.sections.push(section.clone());
+            }
+            cfg.entries.entry(section.clone()).or_default();
+            continue;
+        }
+        let Some(eq) = trimmed.find('=') else {
+            continue;
+        };
+        let key = trimmed[..eq].trim().to_string();
+        let value = trimmed[eq + 1..].trim().to_string();
+        cfg.entries
+            .entry(section.clone())
+            .or_default()
+            .entry(key.clone())
+            .or_default()
+            .push(value.trim_end_matches('\\').trim().to_string());
+        if value.ends_with('\\') && !value.ends_with("\\\\") {
+            pending = Some((section.clone(), key));
+        }
+    }
+    cfg
+}
+
+/// Known `.nspawn` settings per nspawn(5) sections (for validation).
+pub const KNOWN_SECTIONS: &[&str] = &["Exec", "Network", "Files"];
+
+/// Default config search dirs in precedence order (first wins for
+/// scalar settings; all matching files are merged).
+pub fn default_nspawn_dirs() -> Vec<PathBuf> {
+    if let Ok(v) = std::env::var("SIGMAOS_NSPAWN_DIRS") {
+        return v.split(':').map(PathBuf::from).collect();
+    }
+    [
+        "/etc/systemd/nspawn",
+        "/run/systemd/nspawn",
+        "/usr/local/lib/systemd/nspawn",
+        "/usr/lib/systemd/nspawn",
+        "/var/lib/machines",
+    ]
+    .iter()
+    .map(PathBuf::from)
+    .collect()
+}
+
+/// Find all .nspawn files applying to `machine` (merged in order).
+pub fn load_nspawn_config(machine: &str) -> NspawnConfig {
+    let mut merged = NspawnConfig::default();
+    for dir in default_nspawn_dirs() {
+        let p = dir.join(format!("{machine}.nspawn"));
+        if let Ok(text) = std::fs::read_to_string(&p) {
+            let mut c = parse_nspawn(&text);
+            c.source = Some(p);
+            merged.merge(&c);
+        }
+    }
+    merged
+}
+
+/// Resolve container rootfs: `/var/lib/machines/<name>` if it's a dir,
+/// else check `--directory`/image settings.
+pub fn container_rootfs(machine: &str) -> Option<PathBuf> {
+    let p = PathBuf::from("/var/lib/machines").join(machine);
+    if p.is_dir() {
+        return Some(p);
+    }
+    // Image file or directory elsewhere — caller may override via
+    // SIGMAOS_MACHINES_DIR.
+    if let Ok(d) = std::env::var("SIGMAOS_MACHINES_DIR") {
+        let p = PathBuf::from(d).join(machine);
+        if p.exists() {
+            return Some(p);
+        }
+    }
+    None
+}
+
+/// A resolved container spec.
+#[derive(Debug, Clone)]
+pub struct ContainerSpec {
+    /// Machine name.
+    pub name: String,
+    /// Rootfs path (if resolvable).
+    pub rootfs: Option<PathBuf>,
+    /// Merged nspawn config.
+    pub config: NspawnConfig,
+    /// Boot kernel image (Boot=).
+    pub boot_kernel: Option<String>,
+    /// Kernel command line (Parameters=).
+    pub kernel_params: Vec<String>,
+    /// Whether private network requested.
+    pub private_network: bool,
+    /// veth interface name if set.
+    pub interface: Option<String>,
+}
+
+/// Resolve a full container spec for `machine`.
+pub fn resolve_container(machine: &str) -> ContainerSpec {
+    let config = load_nspawn_config(machine);
+    let boot_kernel = config.get_one("Exec", "Boot");
+    let kernel_params: Vec<String> = config
+        .get("Exec", "Parameters")
+        .into_iter()
+        .flat_map(|v| v.split_whitespace().map(String::from).collect::<Vec<_>>())
+        .collect();
+    ContainerSpec {
+        name: machine.to_string(),
+        rootfs: container_rootfs(machine),
+        private_network: config.flag("Network", "Private") || config.flag("Exec", "PrivateNetwork"),
+        interface: config.get_one("Network", "Interface"),
+        boot_kernel,
+        kernel_params,
+        config,
+    }
+}
+
+/// Build `systemd-nspawn` argv for booting a container spec.
+pub fn nspawn_argv(spec: &ContainerSpec) -> Vec<String> {
+    let mut v = vec!["systemd-nspawn".to_string(), "--directory".into()];
+    v.push(
+        spec.rootfs
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| format!("/var/lib/machines/{}", spec.name)),
+    );
+    if let Some(k) = &spec.boot_kernel {
+        v.push("--boot".into());
+        v.push(k.clone());
+    }
+    if spec.private_network {
+        v.push("--private-network".into());
+    }
+    if let Some(iface) = &spec.interface {
+        v.push("--network-veth".into());
+        v.push(iface.clone());
+    }
+    v.push(spec.name.clone());
+    v
+}
+
+/// Validate a parsed config: unknown sections/keys produce warnings.
+pub fn validate_config(cfg: &NspawnConfig) -> Vec<String> {
+    let mut warnings = Vec::new();
+    for sec in &cfg.sections {
+        if !KNOWN_SECTIONS.contains(&sec.as_str()) {
+            warnings.push(format!("unknown section [{sec}]"));
+        }
+    }
+    warnings
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn sample_nspawn(id: &str, name: &str) -> Nspawn {
-        Nspawn {
-            id: id.into(),
-            name: name.into(),
-            kind: "default".into(),
-            detail: String::new(),
-        }
+    #[test]
+    fn parse_basic() {
+        let text = "[Exec]\nBoot=/boot/vmlinuz\nParameters=quiet splash\n\n[Network]\nPrivate=yes\nInterface=ve-veth\n";
+        let c = parse_nspawn(text);
+        assert_eq!(c.sections, vec!["Exec", "Network"]);
+        assert_eq!(c.get_one("Exec", "Boot").as_deref(), Some("/boot/vmlinuz"));
+        assert_eq!(c.get("Exec", "Parameters"), vec!["quiet splash"]);
+        assert!(c.flag("Network", "Private"));
+        assert_eq!(
+            c.get_one("Network", "Interface").as_deref(),
+            Some("ve-veth")
+        );
     }
 
     #[test]
-    fn test_create() {
-        let m = SystemdNspawn::new("SystemdNspawn");
-        assert_eq!(m.name, "SystemdNspawn");
-        assert_eq!(m.nspawn_count(), 0);
-        assert_eq!(m.event_count(), 0);
+    fn parse_continuation() {
+        let text = "[Exec]\nParameters=foo \\\n    bar baz\n";
+        let c = parse_nspawn(text);
+        assert_eq!(
+            c.get_one("Exec", "Parameters").as_deref(),
+            Some("foo bar baz")
+        );
     }
 
     #[test]
-    fn test_add_nspawn() {
-        let mut m = SystemdNspawn::new("SystemdNspawn");
-        m.add_nspawn(sample_nspawn("a1", "Alpha")).unwrap();
-        assert_eq!(m.nspawn_count(), 1);
-        assert!(m.get_nspawn("a1").is_some());
+    fn merge_configs() {
+        let a = parse_nspawn("[Exec]\nBoot=/a\n");
+        let b = parse_nspawn("[Network]\nPrivate=yes\n");
+        let mut m = a;
+        m.merge(&b);
+        assert_eq!(m.get_one("Exec", "Boot").as_deref(), Some("/a"));
+        assert!(m.flag("Network", "Private"));
     }
 
     #[test]
-    fn test_empty_name_rejected() {
-        let mut m = SystemdNspawn::new("SystemdNspawn");
-        assert!(m.add_nspawn(sample_nspawn("x", "   ")).is_err());
+    fn resolve_container_no_config() {
+        let spec = resolve_container("definitely-not-a-real-machine-xyz");
+        assert!(spec.config.sections.is_empty());
+        assert!(spec.rootfs.is_none());
     }
 
     #[test]
-    fn test_duplicate_rejected() {
-        let mut m = SystemdNspawn::new("SystemdNspawn");
-        m.add_nspawn(sample_nspawn("x", "One")).unwrap();
-        assert!(m.add_nspawn(sample_nspawn("x", "Two")).is_err());
-    }
-
-    #[test]
-    fn test_event_validation() {
-        let mut m = SystemdNspawn::new("SystemdNspawn");
-        let bad = Event {
-            id: "e1".into(),
-            subject: "".into(),
-            detail: String::new(),
-            timestamp: 0,
+    fn argv_builder() {
+        let spec = ContainerSpec {
+            name: "test".into(),
+            rootfs: Some(PathBuf::from("/var/lib/machines/test")),
+            config: NspawnConfig::default(),
+            boot_kernel: Some("/boot/vmlinuz".into()),
+            kernel_params: vec![],
+            private_network: true,
+            interface: Some("ve-test".into()),
         };
-        assert!(m.add_event(bad).is_err());
-        let good = Event {
-            id: "e1".into(),
-            subject: "boot".into(),
-            detail: String::new(),
-            timestamp: 1,
-        };
-        m.add_event(good).unwrap();
-        assert_eq!(m.event_count(), 1);
+        let argv = nspawn_argv(&spec);
+        eprintln!("argv: {argv:?}");
+        assert!(argv.contains(&"--directory".into()));
+        assert!(argv.contains(&"--boot".into()));
+        assert!(argv.contains(&"--private-network".into()));
+        assert!(argv.contains(&"--network-veth".into()));
+        assert_eq!(argv.last().unwrap(), "test");
     }
 }

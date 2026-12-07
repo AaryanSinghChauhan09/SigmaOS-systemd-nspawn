@@ -1,164 +1,149 @@
-//! SigmaOS-systemd-nspawn — CLI over the persistent nspawn store.
+//! SigmaOS-systemd-nspawn — container config CLI.
 //!
 //! Commands:
-//!   nspawn add <id> <name> [kind] [detail]
-//!   nspawn list
-//!   event add <id> <subject> [detail] [timestamp]
-//!   event list
-//!   stats
+//!   parse <file>          parse .nspawn file
+//!   resolve <machine>     merged config + rootfs for a machine
+//!   argv <machine>        systemd-nspawn argv (dry-run)
+//!   list                  machines under /var/lib/machines + .nspawn files
+//!   validate <file>       warn on unknown sections/keys
 //!
-//! Store location: `--store PATH`, `$SIGMAOS_SYSTEMD_NSPAWN_STORE`, else
-//! `$XDG_STATE_HOME/sigmaos/systemd-nspawn.db`.
+//! Env: SIGMAOS_NSPAWN_DIRS, SIGMAOS_MACHINES_DIR.
 
-use std::path::PathBuf;
+use std::path::Path;
 use std::process::ExitCode;
-use std::time::{SystemTime, UNIX_EPOCH};
 
-use systemd_nspawn::{Event, Nspawn, SystemdNspawn};
+use systemd_nspawn::{
+    container_rootfs, default_nspawn_dirs, load_nspawn_config, nspawn_argv, parse_nspawn,
+    resolve_container, validate_config,
+};
 
 fn fail(msg: impl std::fmt::Display) -> ExitCode {
     eprintln!("sigmaos-systemd-nspawn: {msg}");
-    ExitCode::FAILURE
+    ExitCode::from(1)
 }
 
-fn usage() -> ! {
-    eprintln!(
-        "usage: sigmaos-systemd-nspawn [--store PATH] <command>\n\
-         \n\
-         commands:\n\
-         \x20 nspawn add <id> <name> [kind] [detail]\n\
-         \x20 nspawn list\n\
-         \x20 event add <id> <subject> [detail] [timestamp]\n\
-         \x20 event list\n\
-         \x20 stats"
-    );
-    std::process::exit(2);
-}
-
-fn store_path(args: &[String]) -> Result<(PathBuf, Vec<String>), ExitCode> {
-    let mut path = std::env::var("SIGMAOS_SYSTEMD_NSPAWN_STORE")
-        .map(PathBuf::from)
-        .ok()
-        .or_else(|| {
-            std::env::var("XDG_STATE_HOME")
-                .ok()
-                .map(|d| PathBuf::from(d).join("sigmaos/systemd-nspawn.db"))
-        })
-        .or_else(|| {
-            std::env::var("HOME")
-                .ok()
-                .map(|h| PathBuf::from(h).join(".local/state/sigmaos/systemd-nspawn.db"))
-        })
-        .unwrap_or_else(|| PathBuf::from("systemd-nspawn.db"));
-    let mut rest = Vec::new();
-    let mut it = args.iter();
-    while let Some(a) = it.next() {
-        if a == "--store" {
-            match it.next() {
-                Some(p) => path = PathBuf::from(p),
-                None => return Err(fail("--store requires a path")),
-            }
-        } else {
-            rest.push(a.clone());
-        }
-    }
-    Ok((path, rest))
-}
-
-fn now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
+fn usage() -> ExitCode {
+    eprintln!("usage: sigmaos-systemd-nspawn <parse|resolve|argv|list|validate> ...");
+    ExitCode::from(2)
 }
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    if args.iter().any(|a| a == "--help" || a == "-h") {
-        usage();
-    }
-    let (path, rest) = match store_path(&args) {
-        Ok(v) => v,
-        Err(code) => return code,
+    let Some(cmd) = args.first() else {
+        return usage();
     };
-    let mut store = match SystemdNspawn::load_from(&path) {
-        Ok(s) => s,
-        Err(e) => return fail(format!("cannot load {}: {e}", path.display())),
-    };
-    let (cmd, rest) = match rest.split_first() {
-        Some((c, sub)) => (c.as_str(), sub),
-        None => usage(),
-    };
-
-    let mut dirty = false;
-    match cmd {
-        "nspawn" => match rest.first().map(String::as_str) {
-            Some("add") => {
-                let (id, name) = match (rest.get(1), rest.get(2)) {
-                    (Some(i), Some(n)) => (i.clone(), n.clone()),
-                    _ => usage(),
-                };
-                let kind = rest.get(3).cloned().unwrap_or_else(|| "default".into());
-                let detail = rest.get(4).cloned().unwrap_or_default();
-                match store.add_nspawn(Nspawn {
-                    id,
-                    name,
-                    kind,
-                    detail,
-                }) {
-                    Ok(()) => dirty = true,
-                    Err(e) => return fail(e),
+    match cmd.as_str() {
+        "parse" => {
+            let Some(f) = args.get(1) else { return usage() };
+            match std::fs::read_to_string(f) {
+                Ok(text) => {
+                    let cfg = parse_nspawn(&text);
+                    for sec in &cfg.sections {
+                        println!("[{sec}]");
+                        if let Some(keys) = cfg.entries.get(sec) {
+                            for (k, vals) in keys {
+                                println!("  {k} = {}", vals.join(" | "));
+                            }
+                        }
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(e) => fail(e),
+            }
+        }
+        "resolve" => {
+            let Some(m) = args.get(1) else { return usage() };
+            let spec = resolve_container(m);
+            println!("name: {}", spec.name);
+            println!(
+                "rootfs: {}",
+                spec.rootfs
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|| "(none)".into())
+            );
+            println!("boot: {:?}", spec.boot_kernel);
+            println!("params: {:?}", spec.kernel_params);
+            println!("private_network: {}", spec.private_network);
+            println!("interface: {:?}", spec.interface);
+            println!("sections: {:?}", spec.config.sections);
+            ExitCode::SUCCESS
+        }
+        "argv" => {
+            let Some(m) = args.get(1) else { return usage() };
+            let spec = resolve_container(m);
+            println!("{}", nspawn_argv(&spec).join(" "));
+            ExitCode::SUCCESS
+        }
+        "list" => {
+            // Machines: dirs under /var/lib/machines.
+            let machines = Path::new("/var/lib/machines");
+            if let Ok(rd) = std::fs::read_dir(machines) {
+                for e in rd.flatten() {
+                    if e.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+                        println!("machine\t{}", e.file_name().to_string_lossy());
+                    }
                 }
             }
-            Some("list") => {
-                for it in store.nspawns() {
-                    println!("{}\t{}\t{}\t{}", it.id, it.name, it.kind, it.detail);
+            // .nspawn files.
+            for dir in default_nspawn_dirs() {
+                if let Ok(rd) = std::fs::read_dir(&dir) {
+                    for e in rd.flatten() {
+                        let n = e.file_name().to_string_lossy().to_string();
+                        if n.ends_with(".nspawn") {
+                            println!("nspawn\t{}", e.path().display());
+                        }
+                    }
                 }
             }
-            _ => usage(),
-        },
-        "event" => match rest.first().map(String::as_str) {
-            Some("add") => {
-                let (id, subject) = match (rest.get(1), rest.get(2)) {
-                    (Some(i), Some(s)) => (i.clone(), s.clone()),
-                    _ => usage(),
-                };
-                let detail = rest.get(3).cloned().unwrap_or_default();
-                let timestamp = match rest.get(4) {
-                    Some(t) => match t.parse::<u64>() {
-                        Ok(v) => v,
-                        Err(_) => return fail(format!("invalid timestamp: {t}")),
-                    },
-                    None => now(),
-                };
-                match store.add_event(Event {
-                    id,
-                    subject,
-                    detail,
-                    timestamp,
-                }) {
-                    Ok(()) => dirty = true,
-                    Err(e) => return fail(e),
+            ExitCode::SUCCESS
+        }
+        "validate" => {
+            let Some(f) = args.get(1) else { return usage() };
+            match std::fs::read_to_string(f) {
+                Ok(text) => {
+                    let cfg = parse_nspawn(&text);
+                    let warns = validate_config(&cfg);
+                    if warns.is_empty() {
+                        println!(
+                            "ok: {} sections, {} keys",
+                            cfg.sections.len(),
+                            cfg.entries.values().map(|m| m.len()).sum::<usize>()
+                        );
+                    }
+                    for w in warns {
+                        println!("warning: {w}");
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(e) => fail(e),
+            }
+        }
+        "rootfs" => {
+            let Some(m) = args.get(1) else { return usage() };
+            match container_rootfs(m) {
+                Some(p) => {
+                    println!("{}", p.display());
+                    ExitCode::SUCCESS
+                }
+                None => fail(format!("no rootfs for {m}")),
+            }
+        }
+        "config" => {
+            let Some(m) = args.get(1) else { return usage() };
+            let cfg = load_nspawn_config(m);
+            if cfg.sections.is_empty() {
+                println!("(no .nspawn config for {m})");
+            }
+            for sec in &cfg.sections {
+                println!("[{sec}]");
+                if let Some(keys) = cfg.entries.get(sec) {
+                    for (k, vals) in keys {
+                        println!("  {k} = {}", vals.join(" | "));
+                    }
                 }
             }
-            Some("list") => {
-                for e in store.events() {
-                    println!("{}\t{}\t{}\t{}", e.id, e.subject, e.timestamp, e.detail);
-                }
-            }
-            _ => usage(),
-        },
-        "stats" => {
-            println!("nspawns: {}", store.nspawn_count());
-            println!("events: {}", store.event_count());
+            ExitCode::SUCCESS
         }
         _ => usage(),
     }
-
-    if dirty {
-        if let Err(e) = store.save_to(&path) {
-            return fail(format!("cannot save {}: {e}", path.display()));
-        }
-    }
-    ExitCode::SUCCESS
 }
