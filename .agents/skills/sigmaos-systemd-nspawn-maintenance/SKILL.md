@@ -1,6 +1,6 @@
 ---
 name: sigmaos-systemd-nspawn-maintenance
-description: Maintain SigmaOS-systemd-nspawn (system): systemd nspawn
+description: "Maintain SigmaOS-systemd-nspawn (system): systemd nspawn"
 ---
 
 # SigmaOS-systemd-nspawn Maintenance & Parity Skill
