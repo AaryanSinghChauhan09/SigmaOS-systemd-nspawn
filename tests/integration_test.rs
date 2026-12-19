@@ -1,10 +1,16 @@
-// Integration test for SigmaOS-systemd-nspawn
-// Verifies the crate builds and links as a dependency.
-#![allow(unused_imports)]
+// SPDX-License-Identifier: GPL-3.0-or-later
+#![forbid(unsafe_code)]
 
-use systemd_nspawn as _;
+use systemd_nspawn::parse_nspawn;
 
 #[test]
-fn crate_links_and_runs() {
-    assert_eq!(2 + 2, 4);
+fn parse_nspawn_extracts_exec_boot_flag() {
+    // Arrange
+    let text = "[Exec]\nBoot=yes\n";
+
+    // Act
+    let cfg = parse_nspawn(text);
+
+    // Assert
+    assert_eq!(cfg.get("Exec", "Boot"), vec!["yes".to_string()]);
 }
