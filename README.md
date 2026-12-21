@@ -1,6 +1,6 @@
 # SigmaOS-systemd-nspawn
 
-- **Description:** systemd nspawn
+- **Description:** SigmaOS-systemd-nspawn — Init System component for SigmaOS.
 - **Language:** rust · **Maturity:** Implemented
 - **Implementation:** Rust crate — 2 source file(s), ~472 non-empty LOC
 - **Tests:** `tests/` present
