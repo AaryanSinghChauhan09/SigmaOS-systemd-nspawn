@@ -4,7 +4,7 @@
 
 ## 1. Current Working Status
 
-- **Description:** systemd nspawn
+- **Description:** systemd-nspawn container configuration
 - **Working State:** **Implemented & Tested**
 - **Component Metadata:** Name `SigmaOS-systemd-nspawn` · Version `0.1.0` · Kind `init_system` · Category `Init System`
 - **Declared Maturity:** `Implemented` | **Active Registry (`COMPONENTS-ACTIVE.toml`):** No
