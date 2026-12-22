@@ -4,7 +4,7 @@ systemd nspawn
 
 ## Component contract
 
-- **Provides:** component
+- **Provides:** `sigmaos-systemd-nspawn`
 - **Maturity:** Implemented
 - **Language:** rust
 
