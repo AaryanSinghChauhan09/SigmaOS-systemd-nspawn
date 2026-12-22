@@ -3,7 +3,7 @@ name = "SigmaOS-systemd-nspawn"
 version = "0.1.0"
 edition = "2021"
 license = "GPL-3.0-or-later"
-description = "SigmaOS systemd-nspawn component - init_system"
+description = "systemd-nspawn container configuration"
 
 [lib]
 name = "systemd_nspawn"
