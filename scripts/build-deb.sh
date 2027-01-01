@@ -89,7 +89,7 @@ Section: utils
 Priority: optional
 Depends: libc6
 Description: systemd-nspawn container configuration
- systemd-nspawn container configuration
+ SigmaOS component: systemd-nspawn container configuration
 CTL
 
 PKG_DESC="$(sed -n 's/^Description: //p' "${STAGE}/DEBIAN/control" | head -1)"
